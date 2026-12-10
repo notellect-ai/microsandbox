@@ -11,6 +11,8 @@ pub mod checkpoint;
 #[cfg(feature = "client")]
 mod client;
 mod error;
+#[cfg(feature = "client")]
+pub mod owner;
 #[cfg(feature = "runner")]
 mod runner;
 

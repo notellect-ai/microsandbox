@@ -7,10 +7,10 @@ release tags `vX.Y.Z-notellect.N`. Pushing such a tag builds `msb` (with agentd
 embedded) and `libkrunfw` for macOS, Linux and Windows from this source, as
 upstream's release does, and publishes them with `checksums.sha256`.
 
-For v0.8.1 the current branch is `notellect/v0.8.1-safe-kill`:
-`notellect/v0.8.1-proxy-l7` (tag `.8`: `notellect/v0.8.1-proxy`, tag `.7`,
-plus the recorded-owner ACCESS_DENIED fix) plus the balloon fix and the safe
-kill by recorded PID. The next tag is cut from it. The
+For v0.8.1 the current branch is `notellect/v0.8.1-owner-exit`:
+`notellect/v0.8.1-safe-kill` (tag `.9`: `notellect/v0.8.1-proxy-l7`, tag `.8`,
+plus the balloon fix and the safe kill by recorded PID) plus the owner-exit
+watch. The next tag is cut from it. The
 earlier branches (`notellect/v0.8.1`, `-ci`, `-ci2` to `-ci15`, some `-wip`)
 are earlier pushes of the same work, left as they were.
 
@@ -25,6 +25,7 @@ are earlier pushes of the same work, left as they were.
 | `v0.8.1-notellect.7` | `notellect/v0.8.1-proxy` (outbound proxy: host names, CONNECT by name, bypass, restore) |
 | `v0.8.1-notellect.8` | `notellect/v0.8.1-proxy-l7` (a recorded runtime PID this user may not open counts as alive) |
 | `v0.8.1-notellect.9` | `notellect/v0.8.1-safe-kill` (no free page reporting on Windows; a recorded PID is judged and ended only as the run's own runtime) |
+| `v0.8.1-notellect.10` | `notellect/v0.8.1-owner-exit` (`msb machine` stops when the process named in `MSB_OWNER_PID` exits) |
 
 Commits on top of upstream v0.8.1 (carried over from `notellect/v0.7.16`; the
 `snapshot restore` mount flags were dropped because 0.8 boots snapshots with
@@ -188,6 +189,19 @@ Known and left as they are (from a review of the v0.8.1 commits):
   Linux pidfd, macOS compare right before `kill`); `runtime/reap.rs` keeps the
   shared rules. No start time to compare, or ERROR_ACCESS_DENIED, is unknown:
   never killed and never reconciled as exited. Upstream later.
+- `msb machine` stops its VM when an owner process exits, whoever spawned it
+  and however (detached `msb create` included, whose parent-watch pipe is
+  off). The owner is named by `MSB_OWNER_PID` plus `MSB_OWNER_STARTED`, its
+  start time in the platform's own unit (macOS kern.proc µs, Linux
+  /proc stat ticks, Windows creation FILETIME), so a reused PID is never
+  watched. The machine registers before the guest boots: kqueue
+  `EVFILT_PROC`/`NOTE_EXIT` on macOS, `pidfd_open` on Linux, a SYNCHRONIZE
+  handle on Windows; an owner already gone fails the start. On exit it asks
+  the guest to shut down, waits the flush timeout and exits
+  (`EXIT_REASON_PARENT_EXIT`). Unset variables change nothing. Notellect sets
+  them for every VM so none outlives the App. `owner_exit.rs` hard-kills the
+  owner while idle, during exec and during boot, and with two owners.
+  Upstream later.
 
 `notellect-windows-check.yml` runs formatting, clippy and the tests of these
 commits that need no microVM on a GitHub Windows runner, on every push to a

@@ -749,6 +749,10 @@ fn run(
 
     tracing::info!(sandbox = %config.sandbox_name, "sandbox starting");
 
+    // Register for the owner's exit before anything boots, so an owner that dies at any
+    // later point is seen. An owner already gone fails the start.
+    let owner_exit = watch_owner()?;
+
     // Before any pipe exists: an elevated runtime keeps the UAC boundary unless the launch
     // opted in to sharing its pipes with non-elevated runs in its sign-in session.
     #[cfg(windows)]
@@ -1394,6 +1398,28 @@ fn run(
             let _ = socket_paths.remove_artifacts();
             return Err(e);
         }
+    }
+
+    if let Some((owner, owner_exit)) = owner_exit
+        && let Err(e) = spawn_owner_watch(
+            owner,
+            owner_exit,
+            Arc::clone(&shared),
+            Arc::clone(&exit_reason),
+            exit_handle.clone(),
+            config.sandbox_name.clone(),
+            shutdown_flush_timeout,
+        )
+    {
+        let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
+        if let Some(writer) = metrics_writer.clone() {
+            let _ = writer.release(ReleaseMode::Free);
+        } else {
+            release_reserved_metrics_slot(config.metrics_slot.as_ref());
+        }
+        let _ = crate::ipc::remove_socket_pair(&config.agent_sock_path);
+        let _ = socket_paths.remove_artifacts();
+        return Err(e);
     }
 
     #[cfg(feature = "net")]
@@ -3646,7 +3672,6 @@ async fn request_guest_shutdown_async(shared: &Arc<ConsoleSharedState>) -> Runti
         .await
 }
 
-#[cfg(any(unix, test))]
 fn request_guest_shutdown_with_timeout(
     shared: &ConsoleSharedState,
     timeout: Duration,
@@ -3690,6 +3715,74 @@ fn guest_shutdown_flush_timeout_with_override(
     } else {
         microsandbox_protocol::NORMAL_SHUTDOWN_FLUSH_TIMEOUT
     }
+}
+
+/// The owner named by the environment, registered for exit.
+fn watch_owner() -> RuntimeResult<Option<(crate::owner::Owner, crate::owner::OwnerExit)>> {
+    let Some(owner) = crate::owner::Owner::from_env().map_err(RuntimeError::Custom)? else {
+        return Ok(None);
+    };
+    match owner.watch() {
+        Ok(Some(exit)) => {
+            tracing::info!(
+                owner_pid = owner.pid(),
+                "sandbox stops when its owner exits"
+            );
+            Ok(Some((owner, exit)))
+        }
+        Ok(None) => Err(RuntimeError::Custom(format!(
+            "the owner process {} has exited; not starting a sandbox it would not stop",
+            owner.pid()
+        ))),
+        Err(error) => Err(RuntimeError::Custom(format!(
+            "watch the owner process {}: {error}",
+            owner.pid()
+        ))),
+    }
+}
+
+/// Stop the sandbox when its owner exits, as an attached sandbox stops when its creator does.
+///
+/// The guest gets the same shutdown request and flush window; its request is bounded by
+/// that window too, so a guest still booting (no agent to receive it) does not hold the
+/// VM for the relay's ordinary 60 s.
+fn spawn_owner_watch(
+    owner: crate::owner::Owner,
+    owner_exit: crate::owner::OwnerExit,
+    shared: Arc<ConsoleSharedState>,
+    exit_reason: Arc<std::sync::atomic::AtomicU8>,
+    exit_handle: msb_krun::ExitHandle,
+    sandbox_name: String,
+    shutdown_flush_timeout: Duration,
+) -> RuntimeResult<()> {
+    std::thread::Builder::new()
+        .name(format!("msb-owner-watch-{sandbox_name}"))
+        .spawn(move || {
+            match owner_exit.wait() {
+                Ok(()) => tracing::info!(owner_pid = owner.pid(), "owner exited; stopping sandbox"),
+                Err(err) => {
+                    tracing::warn!(owner_pid = owner.pid(), error = %err, "owner watch failed; stopping sandbox")
+                }
+            }
+            exit_reason.store(EXIT_REASON_PARENT_EXIT, std::sync::atomic::Ordering::SeqCst);
+            if shared
+                .resident_paused
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                exit_handle.trigger();
+                return;
+            }
+            let request_timeout = shutdown_flush_timeout.max(Duration::from_secs(1));
+            if let Err(err) = request_guest_shutdown_with_timeout(&shared, request_timeout) {
+                tracing::warn!(error = %err, "owner-exit shutdown request failed");
+            } else {
+                std::thread::sleep(shutdown_flush_timeout);
+            }
+            exit_handle.trigger();
+        })
+        .map_err(RuntimeError::Io)?;
+
+    Ok(())
 }
 
 #[cfg(unix)]
