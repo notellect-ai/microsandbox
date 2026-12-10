@@ -3,13 +3,14 @@
 # Windows runners cannot boot a microVM; tests that need one run on
 # Notellect's Windows VM instead.
 #
-# Runs on every push to a notellect/* branch, and from notellect-release.yml,
-# whose build waits for it, so a tag is never published without it.
+# Runs from notellect-release.yml, whose build waits for it, so a tag is never
+# published without it, or by hand (workflow_dispatch). Not on every push:
+# Actions minutes are paid; run the checks locally or on the Windows handheld
+# while a branch is in progress. Mutation and performance runs also stay off
+# Actions.
 name: Notellect Windows check
 
 on:
-  push:
-    branches: ["notellect/**"]
   workflow_call:
   workflow_dispatch:
 

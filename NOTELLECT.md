@@ -26,6 +26,7 @@ are earlier pushes of the same work, left as they were.
 | `v0.8.1-notellect.8` | `notellect/v0.8.1-proxy-l7` (a recorded runtime PID this user may not open counts as alive) |
 | `v0.8.1-notellect.9` | `notellect/v0.8.1-safe-kill` (no free page reporting on Windows; a recorded PID is judged and ended only as the run's own runtime) |
 | `v0.8.1-notellect.10` | `notellect/v0.8.1-owner-exit` (`msb machine` stops when the process named in `MSB_OWNER_PID` exits) |
+| `v0.8.1-notellect.11` | `notellect/v0.8.1-owner-exit` (an owner it may not watch runs unwatched; Windows check no longer on every push) |
 
 Commits on top of upstream v0.8.1 (carried over from `notellect/v0.7.16`; the
 `snapshot restore` mount flags were dropped because 0.8 boots snapshots with
@@ -199,13 +200,20 @@ Known and left as they are (from a review of the v0.8.1 commits):
   handle on Windows; an owner already gone fails the start. On exit it asks
   the guest to shut down, waits the flush timeout and exits
   (`EXIT_REASON_PARENT_EXIT`). Unset variables change nothing. Notellect sets
-  them for every VM so none outlives the App. `owner_exit.rs` hard-kills the
-  owner while idle, during exec and during boot, and with two owners.
-  Upstream later.
+  them for every VM so none outlives the App. An owner this process may not
+  watch (another user's, access denied) is logged and the VM runs unwatched;
+  the start never fails for it. `owner_exit.rs` hard-kills the owner while
+  idle, during exec and during boot, with two owners, with 20 VMs, after a
+  CLI `create` that exited at once, and after snapshot boot and restore;
+  a living owner's idle VMs keep running, and create/stop cycles leave no
+  process or handle. Upstream later.
 
 `notellect-windows-check.yml` runs formatting, clippy and the tests of these
-commits that need no microVM on a GitHub Windows runner, on every push to a
-`notellect/*` branch; the release waits for it. Tests that boot a microVM run
+commits that need no microVM on a GitHub Windows runner, when the release
+calls it (the release waits for it) or when dispatched by hand; not on every
+push, since Actions minutes are paid. The other workflows (PR proof, mutants,
+perf builds, branch check) are disabled: run mutation and performance work
+locally or on the Windows handheld. Tests that boot a microVM run
 on Notellect's Windows VM. Every test step that waits (a read, write, join,
 recv or wait) has an explicit limit and fails naming that step; use
 `test_utils::{with_deadline, join_within, recv_within, Deadline}`.
