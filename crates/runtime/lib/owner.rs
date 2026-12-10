@@ -645,4 +645,64 @@ mod tests {
         assert!(started > 0);
         assert_eq!(process_started(pid).unwrap(), Some(started));
     }
+
+    /// Open descriptors (Unix) or handles (Windows) of this process.
+    fn open_handles() -> usize {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+            let mut count = 0u32;
+            assert_ne!(
+                unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
+                0
+            );
+            count as usize
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::read_dir("/dev/fd").expect("list fds").count()
+        }
+    }
+
+    /// Each watch holds one kqueue, pidfd or process handle and gives it back
+    /// when dropped: a thousand watches leave the count where it was. Other
+    /// tests open files in parallel, so a few count as noise; a leak shows as
+    /// hundreds.
+    #[test]
+    fn a_thousand_watches_leak_no_handle() {
+        let mut child = sleeper();
+        let owner = owner_of(&child);
+        drop(owner.watch().expect("watch").expect("alive"));
+        let before = open_handles();
+        for _ in 0..1000 {
+            drop(owner.watch().expect("watch").expect("alive"));
+        }
+        let after = open_handles();
+        assert!(
+            after <= before + 16,
+            "open handles grew from {before} to {after} over 1000 watches"
+        );
+        child.kill().expect("kill owner");
+        let _ = child.wait();
+    }
+
+    /// A live process this one may not watch (another user's) is reported as an
+    /// error, which the runner turns into an unwatched start, never as gone,
+    /// which would refuse the start.
+    #[test]
+    fn another_users_process_is_never_taken_for_gone() {
+        // init / launchd; on Windows the System process, which an elevated
+        // runner may open and an ordinary user may not even read.
+        let pid = if cfg!(windows) { 4 } else { 1 };
+        let started = match process_started(pid) {
+            Ok(Some(started)) => started,
+            Ok(None) => panic!("process {pid} taken for exited"),
+            // Not even readable: any start time names it.
+            Err(_) => 1,
+        };
+        match Owner::new(pid, started).watch() {
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => panic!("live process {pid} was taken for an exited owner"),
+        }
+    }
 }

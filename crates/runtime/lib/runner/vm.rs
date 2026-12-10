@@ -3734,10 +3734,18 @@ fn watch_owner() -> RuntimeResult<Option<(crate::owner::Owner, crate::owner::Own
             "the owner process {} has exited; not starting a sandbox it would not stop",
             owner.pid()
         ))),
-        Err(error) => Err(RuntimeError::Custom(format!(
-            "watch the owner process {}: {error}",
-            owner.pid()
-        ))),
+        // An owner this process may not watch (another user's, or one whose
+        // access is denied) is a fault of the setup, never a reason to fail the
+        // task: the VM runs as it did before owners, and the embedder's own
+        // cleanup still applies.
+        Err(error) => {
+            tracing::warn!(
+                owner_pid = owner.pid(),
+                %error,
+                "cannot watch the owner process; the sandbox will not stop with it"
+            );
+            Ok(None)
+        }
     }
 }
 
