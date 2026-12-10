@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use microsandbox::Sandbox;
+use microsandbox::{Sandbox, sandbox::SandboxStatus};
 use microsandbox_runtime::owner::{OWNER_PID_ENV, OWNER_STARTED_ENV, process_started};
 
 //--------------------------------------------------------------------------------------------------
@@ -140,6 +140,15 @@ async fn create_owned(
     name: &str,
     owner: &OwnerProcess,
 ) -> microsandbox::MicrosandboxResult<Sandbox> {
+    create_owned_with(name, owner, 256).await
+}
+
+/// Create a detached VM of `memory` MiB whose machine names `owner`.
+async fn create_owned_with(
+    name: &str,
+    owner: &OwnerProcess,
+    memory: u32,
+) -> microsandbox::MicrosandboxResult<Sandbox> {
     for (key, value) in owner.env() {
         // SAFETY: each case runs alone in its own test process (see run_isolated).
         unsafe { std::env::set_var(key, value) };
@@ -150,7 +159,7 @@ async fn create_owned(
         Sandbox::builder(name)
             .image(IMAGE)
             .cpus(1)
-            .memory(256)
+            .memory(memory)
             .replace()
             .create_detached(),
     )
@@ -383,6 +392,264 @@ async fn two_owners() {
     eprintln!("owner-exit two owners: second VM gone {took:?} after its owner kill");
 }
 
+/// The msb CLI in the runtime under test.
+fn msb_cli() -> PathBuf {
+    PathBuf::from(std::env::var_os("MSB_PATH").expect("MSB_PATH names the runtime"))
+}
+
+/// Run one msb CLI command, as Notellect does, and wait for it to exit.
+/// `owner` names the VM's owner in the command's environment.
+fn cli(owner: Option<&OwnerProcess>, args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(msb_cli());
+    command
+        .args(args)
+        .env_remove(OWNER_PID_ENV)
+        .env_remove(OWNER_STARTED_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(owner) = owner {
+        command.envs(owner.env());
+    }
+    let child = command.spawn().unwrap();
+    test_utils::with_deadline(
+        &format!("msb {}", args.join(" ")),
+        CREATE_LIMIT,
+        move || child.wait_with_output().unwrap(),
+    )
+}
+
+fn cli_ok(owner: Option<&OwnerProcess>, args: &[&str]) {
+    let output = cli(owner, args);
+    assert!(
+        output.status.success(),
+        "msb {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn status_of(name: &str) -> SandboxStatus {
+    within("status", SHELL_LIMIT, async {
+        Sandbox::get(name).await.unwrap().status().await.unwrap()
+    })
+    .await
+}
+
+/// Wait for the sandbox to leave Running after its owner died.
+async fn stops_within(name: &str, since: Instant) -> Duration {
+    while status_of(name).await == SandboxStatus::Running {
+        assert!(
+            since.elapsed() < EXIT_BOUND,
+            "sandbox `{name}` still Running {:?} after its owner died",
+            since.elapsed()
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    since.elapsed()
+}
+
+/// Seconds an idle VM must keep running while its owner lives.
+fn idle_window() -> Duration {
+    Duration::from_secs(
+        std::env::var("MSB_OWNER_EXIT_IDLE_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(10),
+    )
+}
+
+/// Notellect's path: a detached `msb create` whose CLI exits at once. The VM
+/// names the long-lived owner, not the CLI, so it keeps running after the CLI
+/// is gone and stops only when the owner dies.
+async fn cli_create() {
+    let mut owner = OwnerProcess::spawn();
+    cli_ok(
+        Some(&owner),
+        &["create", "--name", "owner-cli", "--memory", "256M", IMAGE],
+    );
+    let sandbox = Sandbox::get("owner-cli").await.unwrap();
+    tokio::time::sleep(idle_window()).await;
+    assert_eq!(status_of("owner-cli").await, SandboxStatus::Running);
+    assert_ready(&sandbox).await;
+    let took = stops_within("owner-cli", owner.kill()).await;
+    eprintln!("owner-exit cli: VM stopped {took:?} after owner kill");
+}
+
+/// A VM booted from a snapshot (`create --from-snapshot`) or restored
+/// (`msb restore --proxy`) watches the owner its own command named.
+async fn snapshot() {
+    let mut first = OwnerProcess::spawn();
+    cli_ok(
+        Some(&first),
+        &[
+            "create",
+            "--name",
+            "owner-snap-src",
+            "--memory",
+            "256M",
+            IMAGE,
+        ],
+    );
+    let source = Sandbox::get("owner-snap-src").await.unwrap();
+    assert_ready(&source).await;
+    cli_ok(
+        None,
+        &[
+            "exec",
+            "owner-snap-src",
+            "--",
+            "sh",
+            "-c",
+            "echo kept > /root/mark",
+        ],
+    );
+    cli_ok(None, &["stop", "owner-snap-src"]);
+    cli_ok(
+        None,
+        &[
+            "snapshot",
+            "create",
+            "--sandbox",
+            "owner-snap-src",
+            "owner-snap",
+        ],
+    );
+    first.kill();
+
+    let mut second = OwnerProcess::spawn();
+    cli_ok(
+        Some(&second),
+        &[
+            "create",
+            "--from-snapshot",
+            "owner-snap",
+            "--name",
+            "owner-snap-boot",
+        ],
+    );
+    let booted = Sandbox::get("owner-snap-boot").await.unwrap();
+    assert_ready(&booted).await;
+    let mut names = vec!["owner-snap-boot"];
+    let restore = cli(
+        Some(&second),
+        &[
+            "restore",
+            "--name",
+            "owner-snap-restore",
+            "--proxy",
+            "http://127.0.0.1:9",
+            "owner-snap",
+        ],
+    );
+    if restore.status.success() {
+        names.push("owner-snap-restore");
+    } else {
+        // A disk snapshot may not be restorable; restore then must not leave a VM.
+        eprintln!(
+            "owner-exit snapshot: restore refused: {}",
+            String::from_utf8_lossy(&restore.stderr).trim()
+        );
+    }
+    let killed = second.kill();
+    for name in names {
+        let took = stops_within(name, killed).await;
+        eprintln!("owner-exit snapshot: {name} stopped {took:?} after owner kill");
+    }
+}
+
+/// Many VMs of one owner all stop when it dies.
+async fn many() {
+    let count: usize = std::env::var("MSB_OWNER_EXIT_MANY")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(20);
+    let mut owner = OwnerProcess::spawn();
+    let mut machines = Vec::with_capacity(count);
+    for index in 0..count {
+        let sandbox = create_owned_with(&format!("owner-many-{index}"), &owner, 128)
+            .await
+            .unwrap();
+        machines.push(machine_of(&sandbox).await);
+    }
+    assert!(machines.iter().all(Machine::alive));
+    let killed = owner.kill();
+    let mut slowest = Duration::ZERO;
+    for machine in &machines {
+        slowest = slowest.max(machine.exited_within(killed).await);
+    }
+    eprintln!("owner-exit many: all {count} VMs gone within {slowest:?} of owner kill");
+}
+
+/// A living owner's idle VMs are never stopped: the watch fires only on exit.
+async fn long_idle() {
+    let mut owner = OwnerProcess::spawn();
+    let a = create_owned("owner-idle-a", &owner).await.unwrap();
+    let b = create_owned("owner-idle-b", &owner).await.unwrap();
+    let machines = [machine_of(&a).await, machine_of(&b).await];
+    let window = idle_window();
+    tokio::time::sleep(window).await;
+    assert!(
+        machines.iter().all(Machine::alive),
+        "a VM stopped while its owner lived"
+    );
+    assert_ready(&a).await;
+    assert_ready(&b).await;
+    eprintln!("owner-exit long idle: both VMs alive after {window:?}");
+    let killed = owner.kill();
+    for machine in &machines {
+        machine.exited_within(killed).await;
+    }
+}
+
+/// Open descriptors (Unix) or handles (Windows) of this process.
+fn open_handles() -> usize {
+    #[cfg(windows)]
+    {
+        let mut count = 0u32;
+        let ok = unsafe {
+            windows_sys::Win32::System::Threading::GetProcessHandleCount(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                &mut count,
+            )
+        };
+        assert_ne!(ok, 0, "GetProcessHandleCount failed");
+        count as usize
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::read_dir("/dev/fd").unwrap().count()
+    }
+}
+
+/// Repeated create/stop with an owner leaves no VM and no handle behind.
+async fn cycles() {
+    let rounds: usize = std::env::var("MSB_OWNER_EXIT_CYCLES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(25);
+    let owner = OwnerProcess::spawn();
+    let mut baseline = None;
+    for round in 0..rounds {
+        let sandbox = create_owned_with("owner-cycle", &owner, 128).await.unwrap();
+        let machine = machine_of(&sandbox).await;
+        within("stop", SHELL_LIMIT, sandbox.stop()).await.unwrap();
+        machine.exited_within(Instant::now()).await;
+        drop(sandbox);
+        // The first round warms the SDK's pools; later rounds must not grow.
+        if round == 0 {
+            baseline = Some(open_handles());
+        }
+    }
+    let after = open_handles();
+    let baseline = baseline.unwrap();
+    assert!(
+        after <= baseline + 2,
+        "open handles grew from {baseline} to {after} over {rounds} create/stop rounds"
+    );
+    eprintln!("owner-exit cycles: {rounds} rounds, open handles {baseline} -> {after}");
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -416,6 +683,11 @@ fn isolated_case() {
                 "boot" => boot().await,
                 "gone" => gone().await,
                 "two-owners" => two_owners().await,
+                "cli" => cli_create().await,
+                "snapshot" => snapshot().await,
+                "many" => many().await,
+                "long-idle" => long_idle().await,
+                "cycles" => cycles().await,
                 other => panic!("unknown case {other}"),
             }
         });
@@ -449,4 +721,34 @@ fn owner_already_gone_fails_start() {
 #[ignore = "requires a VM backend and installed runtime"]
 fn two_owners_stop_only_their_own_vm() {
     run_isolated("two-owners");
+}
+
+#[test]
+#[ignore = "requires a VM backend and installed runtime"]
+fn cli_create_exits_and_vm_keeps_running_until_owner_dies() {
+    run_isolated("cli");
+}
+
+#[test]
+#[ignore = "requires a VM backend and installed runtime"]
+fn snapshot_boot_and_restore_watch_their_owner() {
+    run_isolated("snapshot");
+}
+
+#[test]
+#[ignore = "requires a VM backend and installed runtime"]
+fn many_vms_all_stop_with_their_owner() {
+    run_isolated("many");
+}
+
+#[test]
+#[ignore = "requires a VM backend and installed runtime; MSB_OWNER_EXIT_IDLE_SECS sets the soak"]
+fn living_owner_keeps_idle_vms() {
+    run_isolated("long-idle");
+}
+
+#[test]
+#[ignore = "requires a VM backend and installed runtime; MSB_OWNER_EXIT_CYCLES sets the rounds"]
+fn create_stop_cycles_leave_no_vm_or_handle() {
+    run_isolated("cycles");
 }
