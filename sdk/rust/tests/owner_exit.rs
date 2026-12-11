@@ -9,8 +9,9 @@
 
 #![cfg(feature = "local")]
 
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use microsandbox::{Sandbox, sandbox::SandboxStatus};
@@ -22,6 +23,10 @@ use microsandbox_runtime::owner::{OWNER_PID_ENV, OWNER_STARTED_ENV, process_star
 
 const CASE_ENV: &str = "MSB_OWNER_EXIT_CASE";
 const SLEEPER_ENV: &str = "MSB_OWNER_EXIT_SLEEPER";
+/// Where the `hang` case writes its owner's and VM's identities.
+const IDS_ENV: &str = "MSB_OWNER_EXIT_IDS";
+/// How long one isolated case may run before the harness kills it.
+const CASE_LIMIT: Duration = Duration::from_secs(300);
 const IMAGE: &str = "mirror.gcr.io/library/alpine";
 /// Bound on waiting for the OS to report the VM gone after its owner died. The
 /// runtime itself needs the guest shutdown request plus the flush timeout.
@@ -33,26 +38,38 @@ const POLL: Duration = Duration::from_millis(50);
 //--------------------------------------------------------------------------------------------------
 
 /// A process that only sleeps; it plays the Notellect App owning the VM.
+///
+/// It lives exactly as long as the case process holding it: it exits when its
+/// stdin reaches end of file, which happens when `lifeline` is dropped or the
+/// case process dies in any way (the harness kills a case that runs out of
+/// time, and then no `Drop` runs). Without this, a timed-out case left its
+/// owner sleeping and the VMs it owned running, correctly, forever.
 struct OwnerProcess {
     child: Child,
     started: u64,
+    _lifeline: ChildStdin,
 }
 
 impl OwnerProcess {
     fn spawn() -> Self {
-        let child = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "owner_sleeper", "--ignored", "--nocapture"])
             .env(SLEEPER_ENV, "1")
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let lifeline = child.stdin.take().unwrap();
         let pid = child.id() as i32;
         let started = process_started(pid)
             .unwrap()
             .expect("owner process is running");
-        Self { child, started }
+        Self {
+            child,
+            started,
+            _lifeline: lifeline,
+        }
     }
 
     fn env(&self) -> [(&'static str, String); 2] {
@@ -180,7 +197,25 @@ async fn assert_ready(sandbox: &Sandbox) {
 }
 
 fn run_isolated(case: &str) {
+    run_isolated_within(case, CASE_LIMIT);
+}
+
+fn run_isolated_within(case: &str, limit: Duration) {
     let home = tempfile::Builder::new().prefix("owner-").tempdir().unwrap();
+    if let Err(failure) = isolate(case, limit, home.path(), &[], || false) {
+        panic!("{failure}");
+    }
+}
+
+/// Run one case in its own test process with its own MSB_HOME; kill it once
+/// `limit` has passed, or as soon as `kill_when` says so.
+fn isolate(
+    case: &str,
+    limit: Duration,
+    home: &Path,
+    env: &[(&str, &Path)],
+    kill_when: impl Fn() -> bool,
+) -> Result<(), String> {
     let runtime = std::env::var_os("MSB_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -196,30 +231,48 @@ fn run_isolated(case: &str) {
         "missing test runtime: {}",
         runtime.display()
     );
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", "isolated_case", "--ignored", "--nocapture"])
         .env(CASE_ENV, case)
         .env("MSB_PATH", runtime)
-        .env("MSB_HOME", home.path())
+        .env("MSB_HOME", home)
         .env_remove("MSB_TEST_ISOLATE_HOME")
         .env_remove(OWNER_PID_ENV)
         .env_remove(OWNER_STARTED_ENV)
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(300);
+        .stdin(Stdio::null());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
+    let deadline = Instant::now() + limit;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "owner case {case} failed");
-            return;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(format!("owner case {case} failed"))
+            };
+        }
+        if kill_when() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("owner case {case} killed"));
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("owner case {case} timed out");
+            return Err(format!("owner case {case} timed out after {limit:?}"));
         }
         std::thread::sleep(POLL);
     }
+}
+
+fn cycle_rounds() -> usize {
+    std::env::var("MSB_OWNER_EXIT_CYCLES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(25)
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -624,10 +677,7 @@ fn open_handles() -> usize {
 
 /// Repeated create/stop with an owner leaves no VM and no handle behind.
 async fn cycles() {
-    let rounds: usize = std::env::var("MSB_OWNER_EXIT_CYCLES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(25);
+    let rounds = cycle_rounds();
     let owner = OwnerProcess::spawn();
     let mut baseline = None;
     for round in 0..rounds {
@@ -650,6 +700,23 @@ async fn cycles() {
     eprintln!("owner-exit cycles: {rounds} rounds, open handles {baseline} -> {after}");
 }
 
+/// Creates an owned VM, records both identities, then never finishes: the
+/// harness kills this process when its time runs out.
+async fn hang() {
+    let owner = OwnerProcess::spawn();
+    let sandbox = create_owned("owner-hang", &owner).await.unwrap();
+    let machine = machine_of(&sandbox).await;
+    let ids = format!(
+        "{} {} {} {}",
+        owner.child.id(),
+        owner.started,
+        machine.pid,
+        machine.started
+    );
+    std::fs::write(std::env::var_os(IDS_ENV).unwrap(), ids).unwrap();
+    std::future::pending::<()>().await;
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -660,9 +727,10 @@ fn owner_sleeper() {
     if std::env::var_os(SLEEPER_ENV).is_none() {
         return;
     }
-    loop {
-        std::thread::sleep(Duration::from_secs(3600));
-    }
+    // Until the case process holding the other end of stdin is gone.
+    let mut sink = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut sink);
+    std::process::exit(0);
 }
 
 #[test]
@@ -688,6 +756,7 @@ fn isolated_case() {
                 "many" => many().await,
                 "long-idle" => long_idle().await,
                 "cycles" => cycles().await,
+                "hang" => hang().await,
                 other => panic!("unknown case {other}"),
             }
         });
@@ -750,5 +819,60 @@ fn living_owner_keeps_idle_vms() {
 #[test]
 #[ignore = "requires a VM backend and installed runtime; MSB_OWNER_EXIT_CYCLES sets the rounds"]
 fn create_stop_cycles_leave_no_vm_or_handle() {
-    run_isolated("cycles");
+    // About 0.7 s a round; the default limit fits only a few hundred.
+    let rounds = cycle_rounds() as u64;
+    run_isolated_within("cycles", CASE_LIMIT + Duration::from_secs(2 * rounds));
+}
+
+/// A case the harness kills for running out of time takes its owner with it,
+/// and so its VMs. Before the owner sleeper watched its stdin, a timed-out
+/// case's owner slept on and kept its VM running (Windows handheld, 12-11).
+#[test]
+#[ignore = "requires a VM backend and installed runtime"]
+fn a_killed_case_leaves_no_owner_or_vm() {
+    let home = tempfile::Builder::new().prefix("owner-").tempdir().unwrap();
+    let ids_path = home.path().join("hang-ids");
+    let read_ids = || {
+        std::fs::read_to_string(&ids_path)
+            .ok()
+            .filter(|text| text.split_whitespace().count() == 4)
+    };
+    // Killed the moment the VM runs, as the time limit would kill it later.
+    let killed = isolate(
+        "hang",
+        CREATE_LIMIT + SHELL_LIMIT,
+        home.path(),
+        &[(IDS_ENV, &ids_path)],
+        || read_ids().is_some(),
+    );
+    assert_eq!(killed, Err("owner case hang killed".to_string()));
+    let numbers: Vec<u64> = read_ids()
+        .unwrap()
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    let owner = Machine {
+        pid: numbers[0] as i32,
+        started: numbers[1],
+    };
+    let vm = Machine {
+        pid: numbers[2] as i32,
+        started: numbers[3],
+    };
+    let since = Instant::now();
+    while owner.alive() || vm.alive() {
+        assert!(
+            since.elapsed() < EXIT_BOUND,
+            "after the case was killed: owner {} alive {}, VM {} alive {}",
+            owner.pid,
+            owner.alive(),
+            vm.pid,
+            vm.alive()
+        );
+        std::thread::sleep(POLL);
+    }
+    eprintln!(
+        "owner-exit killed case: owner and VM gone {:?} after the kill",
+        since.elapsed()
+    );
 }

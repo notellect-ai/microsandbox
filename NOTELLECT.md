@@ -206,7 +206,9 @@ Known and left as they are (from a review of the v0.8.1 commits):
   idle, during exec and during boot, with two owners, with 20 VMs, after a
   CLI `create` that exited at once, and after snapshot boot and restore;
   a living owner's idle VMs keep running, and create/stop cycles leave no
-  process or handle. Upstream later.
+  process or handle. The test owner exits when its case process dies, so a
+  case the harness kills for time leaves no owner and no VM behind. Upstream
+  later.
 
 `notellect-windows-check.yml` runs formatting, clippy and the tests of these
 commits that need no microVM on a GitHub Windows runner, when the release
